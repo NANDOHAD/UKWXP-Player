@@ -14,17 +14,24 @@ public class TestPlayOriginalEffect : MonoBehaviour
     Mesh runtimeMesh;
     Color tint = Color.white;
     float age;
+    float visualSizeMultiplier = 1f;
 
     public Color CurrentTint => tint;
 
     public void Initialize(Texture2D texture, Shader shader, Vector2 size, float life, Color color, bool faceCamera)
     {
         sourceTexture = texture;
-        displaySize = new Vector2(Mathf.Max(0.01f, Mathf.Abs(size.x)), Mathf.Max(0.01f, Mathf.Abs(size.y)));
+        // User-directed 2026-10-26 Unity presentation tuning. Keep logical sizes
+        // intact so tick growth/atlas animation cannot compound this multiplier.
+        // This affects only explosion sprites, never projectile/collision radii.
+        string textureName = texture != null ? System.IO.Path.GetFileNameWithoutExtension(texture.name) : "";
+        visualSizeMultiplier = string.Equals(textureName, "explode1", System.StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(textureName, "explode2", System.StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(textureName, "Bomb", System.StringComparison.OrdinalIgnoreCase) ? 2f : 1f;
+        SetDisplaySize(size);
         lifeSeconds = Mathf.Max(0f, life);
         tint = color;
         billboard = faceCamera;
-        transform.localScale = new Vector3(displaySize.x, displaySize.y, 1f);
 
         MeshRenderer meshRenderer = GetComponent<MeshRenderer>();
         if (meshRenderer == null || shader == null || texture == null)
@@ -46,6 +53,15 @@ public class TestPlayOriginalEffect : MonoBehaviour
     public void UseAlphaBlend()
     {
         if (runtimeMaterial != null) runtimeMaterial.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+    }
+
+    public void UseGroundSmokeFeather(float groundY)
+    {
+        UseAlphaBlend();
+        if (runtimeMaterial == null) return;
+        // Unity代替: source GSmoke has nonzero border alpha. Feather this material only.
+        runtimeMaterial.SetFloat("_GroundSmokeFeather", 1);
+        runtimeMaterial.SetFloat("_GroundSmokeBaseY", groundY);
     }
 
     public void UseFireMaterialPlanes()
@@ -148,7 +164,7 @@ public class TestPlayOriginalEffect : MonoBehaviour
         displaySize = new Vector2(
             Mathf.Max(0.01f, Mathf.Abs(size.x)),
             Mathf.Max(0.01f, Mathf.Abs(size.y)));
-        transform.localScale = new Vector3(displaySize.x, displaySize.y, 1f);
+        transform.localScale = new Vector3(displaySize.x * visualSizeMultiplier, displaySize.y * visualSizeMultiplier, 1f);
     }
 
     public void SetSheetFrame(int columns, int rows, int frameIndex)

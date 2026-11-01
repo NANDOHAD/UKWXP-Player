@@ -35,6 +35,7 @@ public class TestPlayHudRuntime : MonoBehaviour
     GameObject canvasObject;
     bool ownsCanvas;
     RectTransform specialPanel;
+    TestPlayNavigationHud navigation;
     readonly RectTransform[] specialFills = new RectTransform[3];
     readonly Text[] specialValues = new Text[3];
     public GameObject OwnedCanvas => ownsCanvas ? canvasObject : null;
@@ -54,6 +55,19 @@ public class TestPlayHudRuntime : MonoBehaviour
     public void Bind(TestPlayController source)
     {
         controller = source;
+    }
+
+    public void BindSessionNavigation(GameSession session)
+    {
+        EnsureVisuals();
+        if (canvasObject == null) return;
+        if (navigation == null)
+        {
+            var root = CreateRect("BattleNavigation", canvasObject.transform);
+            SetStretchRect(root, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
+            navigation = root.gameObject.AddComponent<TestPlayNavigationHud>();
+        }
+        navigation.Bind(session, controller);
     }
 
     public void AssignSceneCanvas(GameObject canvas)
@@ -83,6 +97,15 @@ public class TestPlayHudRuntime : MonoBehaviour
     public void HideHud()
     {
         hudVisible = false;
+        // Scene mech slots retain this HUD component across rematches. Release the
+        // session-owned navigation here, not only when the component is destroyed.
+        if (navigation != null)
+        {
+            navigation.gameObject.SetActive(false);
+            if (Application.isPlaying) Destroy(navigation.gameObject);
+            else DestroyImmediate(navigation.gameObject);
+            navigation = null;
+        }
         if (canvasObject != null)
             canvasObject.SetActive(false);
         else if (hudCanvas != null)
@@ -166,6 +189,11 @@ public class TestPlayHudRuntime : MonoBehaviour
 
     void OnDestroy()
     {
+        if (!ownsCanvas && navigation != null)
+        {
+            if (Application.isPlaying) Destroy(navigation.gameObject);
+            else DestroyImmediate(navigation.gameObject);
+        }
         if (!ownsCanvas && specialPanel != null)
         {
             if (Application.isPlaying) Destroy(specialPanel.gameObject);

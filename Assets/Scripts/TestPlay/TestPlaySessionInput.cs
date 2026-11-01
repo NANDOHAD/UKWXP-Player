@@ -37,6 +37,7 @@ public sealed class TestPlayBufferedInputProvider : ITestPlayInputProvider
     int lastTick;
     readonly int mechId;
     public TestPlayBufferedInputProvider(int mechId) { this.mechId = mechId; }
+    internal void ClearPending() { pending = default; }
 
     public void Submit(TestPlaySessionInput sample)
     {

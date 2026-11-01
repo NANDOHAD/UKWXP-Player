@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -15,6 +16,7 @@ public readonly struct MechHandle
 
 public sealed class TestPlayMechSpawn
 {
+    public int ParticipantId;
     /// <summary>Null keeps the original free-for-all session behavior.</summary>
     public int? TeamId;
     public string SourcePath;
@@ -78,6 +80,9 @@ public interface ITestPlayTargetProvider
 /// <summary>Stable identity plus references to one controller's authoritative state.</summary>
 public sealed class MechRuntime
 {
+    public int ParticipantId { get; internal set; }
+    internal Vector3 SpawnPosition;
+    internal Quaternion SpawnRotation;
     public int TeamId { get; internal set; }
     public MechHandle Handle { get; internal set; }
     public TestPlayController Controller { get; internal set; }
@@ -95,6 +100,13 @@ public sealed class MechRuntime
 /// </summary>
 public sealed class GameSession : ITestPlayTargetProvider
 {
+    public TestPlayBattleDefinition Definition { get; private set; }
+    public TestPlayBattleRules BattleRules { get; private set; }
+    public TestPlayBattleResult BattleResult => BattleRules?.Result;
+    public MechRuntime LocalMech => Definition == null ? mechs.FirstOrDefault() : FindParticipant(Definition.LocalParticipantId);
+    public MechRuntime FindParticipant(int id) => mechs.Find(m => m.ParticipantId == id);
+    public event Action<int> ParticipantRespawned;
+    public Func<MechRuntime, Vector3> ResolveRespawnPosition { get; set; }
     public const double TickSeconds = 1.0 / 60.0;
     public Guid SessionId { get; } = Guid.NewGuid();
     public string Status { get; private set; } = "Created";
@@ -114,6 +126,7 @@ public sealed class GameSession : ITestPlayTargetProvider
     readonly Dictionary<int, TestPlayTargetSnapshot> snapshots = new Dictionary<int, TestPlayTargetSnapshot>();
     double accumulator;
     int nextAttackId;
+    readonly Dictionary<int, int[]> attackGenerations = new Dictionary<int, int[]>();
     bool stepping;
     bool stopRequested;
     Task stopTask;
@@ -121,7 +134,7 @@ public sealed class GameSession : ITestPlayTargetProvider
     GameSession(TestPlaySessionClock clock) { Clock = clock; }
 
     public static async Task<GameSession> CreateAsync(IReadOnlyList<TestPlayMechSpawn> spawns,
-        TestPlaySessionClock clock, CancellationToken token = default)
+        TestPlaySessionClock clock, CancellationToken token = default, TestPlayBattleDefinition definition = null)
     {
         if (spawns == null || spawns.Count == 0) throw new ArgumentException("機体を指定してください。");
         // Copy mutable requests before awaiting. Never expose a half-ready session.
@@ -130,13 +143,19 @@ public sealed class GameSession : ITestPlayTargetProvider
         {
             if (s == null || s.Input == null || !float.IsFinite(s.TargetRadius) || s.TargetRadius <= 0)
                 throw new ArgumentException("入力providerと正の対象半径が必要です。");
-            requests.Add(new TestPlayMechSpawn { TeamId = s.TeamId, SourcePath = s.SourcePath, Position = s.Position,
+            requests.Add(new TestPlayMechSpawn { ParticipantId = s.ParticipantId, TeamId = s.TeamId, SourcePath = s.SourcePath, Position = s.Position,
                 Rotation = s.Rotation, TargetRadius = s.TargetRadius, Input = s.Input,
                 Camera = s.Camera, ShowHud = s.ShowHud, HudCanvas = s.HudCanvas,
                 PresentationTemplate = s.PresentationTemplate,
                 UseColliderGrounding = s.UseColliderGrounding, Host = s.Host });
         }
-        var session = new GameSession(clock) { Status = "Loading" };
+        if (definition != null && (requests.Count != definition.Participants.Count ||
+            requests.Select(r => r.ParticipantId).Distinct().Count() != requests.Count ||
+            requests.Any(r => !definition.Participants.Any(p => p.ParticipantId == r.ParticipantId &&
+                p.TeamId == r.TeamId && p.SourcePath == r.SourcePath))))
+            throw new ArgumentException("生成要求が対戦定義と一致しません。");
+        var session = new GameSession(clock) { Status = "Loading", Definition = definition,
+            BattleRules = definition == null ? null : new TestPlayBattleRules(definition) };
         try
         {
             foreach (var s in requests)
@@ -147,7 +166,9 @@ public sealed class GameSession : ITestPlayTargetProvider
                 var assets = await UnityMechBuilder.BuildAsync(data, s.SourcePath, token, s.Host);
                 var mech = new MechRuntime { Handle = new MechHandle(session.SessionId, session.mechs.Count + 1),
                     Assets = assets, Input = s.Input, TargetRadius = s.TargetRadius,
-                    TeamId = s.TeamId ?? -(session.mechs.Count + 1) };
+                    TeamId = s.TeamId ?? -(session.mechs.Count + 1),
+                    ParticipantId = s.ParticipantId == 0 ? session.mechs.Count + 1 : s.ParticipantId,
+                    SpawnPosition = s.Position, SpawnRotation = s.Rotation };
                 session.mechs.Add(mech);
                 if (assets.OwnsHost)
                     assets.Host.name = "SessionMech_" + mech.Handle.MechId;
@@ -243,6 +264,16 @@ public sealed class GameSession : ITestPlayTargetProvider
                         cpu.Prepare(actors, Tick + 1, IsCombatEnded, GetCpuThreatDistance(mech.Handle, actors[mech.Handle.MechId - 1].position));
             }
             for (int i = 0; i < mechs.Count; i++) inputs[i] = mechs[i].Input.Read(mechs[i].Handle.MechId, Tick + 1);
+            if (BattleRules != null)
+                for (int i = 0; i < mechs.Count; i++)
+                {
+                    var p = BattleRules.Get(mechs[i].ParticipantId);
+                    if (!p.Alive || IsCombatEnded) inputs[i] = default;
+                    var input = inputs[i].Effective;
+                    if (input.shot || input.melee || input.special1 || input.special2 || input.special3)
+                        BattleRules.AttackInput(p.Id);
+                    mechs[i].Controller.StockProtected = p.ProtectionTicks > 0;
+                }
             CaptureTargets();
             int existingProjectiles = projectiles.Count;
             Tick++;
@@ -254,8 +285,13 @@ public sealed class GameSession : ITestPlayTargetProvider
             for (int i = 0; i < existingProjectiles; i++)
                 if (projectiles[i] != null) projectiles[i].SimulateSessionTick(this);
             projectiles.RemoveAll(p => p == null || p.SessionExpired);
+            // Unity adapter: finish every owner pose/motion before copying capture matrices,
+            // independent of MechId update order; snapshots remain frozen for this tick.
+            foreach (var mech in mechs) if (mech.Controller != null) mech.Controller.SynchronizeCapturedVictim();
             foreach (var mech in mechs) if (mech.Controller != null) mech.Controller.ValidateSessionLock();
-            if (!IsCombatEnded && mechs.Count > 1 && mechs.FindAll(m => m.IsAlive).Count <= 1)
+            if (BattleRules != null) AdvanceBattleRules();
+            if (!IsCombatEnded && (BattleRules != null ? BattleResult != null :
+                mechs.Count > 1 && mechs.FindAll(m => m.IsAlive).Count <= 1))
             {
                 IsCombatEnded = true;
                 CombatEnded?.Invoke(Tick);
@@ -264,6 +300,55 @@ public sealed class GameSession : ITestPlayTargetProvider
         }
         catch (Exception e) { Fault(e); throw; }
         finally { stepping = false; }
+    }
+
+    void AdvanceBattleRules()
+    {
+        BattleRules.EndTick(Tick, mechs.Where(m => !m.IsAlive).Select(m => m.ParticipantId));
+        foreach (int id in BattleRules.DefeatedThisTick)
+        {
+            var dead = FindParticipant(id);
+            foreach (var mech in mechs) mech.Controller.ForgetStockLife(dead.Handle);
+            // This stock-only policy runs AFTER all hits. Single-battle flying attacks retain their contract.
+            for (int i = projectiles.Count - 1; i >= 0; i--)
+            {
+                var p = projectiles[i];
+                if (p == null || p.OwnerHandle.Equals(dead.Handle) || p.ModelGuidance.Equals(dead.Handle))
+                {
+                    projectiles.RemoveAt(i);
+                    if (p != null) { p.gameObject.SetActive(false); if (Application.isPlaying) UnityEngine.Object.Destroy(p.gameObject); else UnityEngine.Object.DestroyImmediate(p.gameObject); }
+                }
+            }
+        }
+        foreach (int id in BattleRules.RespawnsDue.ToArray())
+        {
+            var mech = FindParticipant(id);
+            Vector3 position = ResolveRespawnPosition != null ? ResolveRespawnPosition(mech) : mech.SpawnPosition;
+            if (!IsRespawnClear(mech, position)) throw new InvalidOperationException("安全な再出撃位置がありません: " + id);
+            mech.Controller.RespawnStockLife(position, mech.SpawnRotation);
+            if (mech.Input is TestPlayBufferedInputProvider buffered) buffered.ClearPending();
+            if (mech.Input is TestPlayCpuInputProvider cpu) cpu.ResetStockLife(mech);
+            BattleRules.CompleteRespawn(id);
+            mech.Controller.StockProtected = BattleRules.Get(id).ProtectionTicks > 0;
+            ParticipantRespawned?.Invoke(id);
+        }
+    }
+
+    public bool IsRespawnClear(MechRuntime mech, Vector3 position)
+    {
+        foreach (var other in mechs)
+            if (other != mech && other.IsAlive && Vector3.Distance(position, other.Controller.robo.root.transform.position) <
+                Mathf.Max(3, other.TargetRadius + mech.TargetRadius + 1)) return false;
+        var root = mech.Controller.robo.root.transform;
+        var cc = root.GetComponent<CharacterController>();
+        if (cc == null || !mech.Controller.useColliderGrounding) return true;
+        float radius = cc.radius * Mathf.Max(Mathf.Abs(root.lossyScale.x), Mathf.Abs(root.lossyScale.z));
+        Vector3 center = root.TransformPoint(cc.center) + position - root.position;
+        float axis = Mathf.Max(0, cc.height * Mathf.Abs(root.lossyScale.y) * .5f - radius);
+        foreach (var hit in Physics.OverlapCapsule(center + Vector3.up * axis, center - Vector3.up * axis,
+            Mathf.Max(.01f, radius - cc.skinWidth), ~0, QueryTriggerInteraction.Ignore))
+            if (!hit.transform.IsChildOf(root) && hit.transform != root) return false;
+        return true;
     }
 
     // C3 Unity adapter: target-linked live moving projectiles at the preceding
@@ -354,7 +439,9 @@ public sealed class GameSession : ITestPlayTargetProvider
     internal int AllocateAttackId(MechHandle owner)
     {
         if (!TryGet(owner, out _)) throw new InvalidOperationException("有効な攻撃ownerが必要です。");
-        return ++nextAttackId;
+        int id = ++nextAttackId;
+        if (BattleRules != null) attackGenerations[id] = mechs.Select(m => BattleRules.Get(m.ParticipantId).Generation).ToArray();
+        return id;
     }
 
     internal bool ResolveHit(int attackId, MechHandle owner, MechHandle target,
@@ -365,10 +452,16 @@ public sealed class GameSession : ITestPlayTargetProvider
         if (attackId <= 0 || attackId > nextAttackId || owner.SessionId != SessionId ||
             owner.MechId < 1 || owner.MechId > mechs.Count || owner.MechId == target.MechId ||
             !TryGet(target, out var snapshot)) return false;
+        if (BattleRules != null && (!attackGenerations.TryGetValue(attackId, out var generations) ||
+            !BattleRules.Get(mechs[owner.MechId - 1].ParticipantId).Alive ||
+            generations[owner.MechId - 1] != BattleRules.Get(mechs[owner.MechId - 1].ParticipantId).Generation ||
+            generations[target.MechId - 1] != BattleRules.Get(mechs[target.MechId - 1].ParticipantId).Generation)) return false;
         var defender = mechs[target.MechId - 1].Controller;
         float before = defender.currentHP;
         resolved = defender.ResolveSessionImpact(hit, attackerPosition, snapshot, melee, hitStopTicks,
             TestPlayCombatCore.Type11ReflectionRoll(attackId, target.MechId, Tick));
+        if (melee && resolved.decision == TestPlayCombatHitDecision.Damaged)
+            mechs[owner.MechId - 1].Controller.RememberMeleeVictim(target);
         HitResolved?.Invoke(new TestPlaySessionHit { sessionId = SessionId.ToString(), tick = Tick,
             attackId = attackId, ownerId = owner.MechId, targetId = target.MechId,
             decision = resolved.decision, requestedDamage = hit.damage, damage = before - defender.currentHP,
@@ -394,7 +487,9 @@ public sealed class GameSession : ITestPlayTargetProvider
     {
         if(Status!="Running" || parent==null || parent.ModelSession!=this || parent.AttackId<=0 || parent.AttackId>nextAttackId)
             throw new InvalidOperationException("Child attack requires a registered parent in this session.");
-        child.AttachSession(this,++nextAttackId,parent.OwnerHandle,guidance);projectiles.Add(child);
+        int id = ++nextAttackId;
+        if (BattleRules != null && attackGenerations.TryGetValue(parent.AttackId, out var generations)) attackGenerations[id] = generations;
+        child.AttachSession(this,id,parent.OwnerHandle,guidance);projectiles.Add(child);
     }
 
     public Task StopAsync()
@@ -414,9 +509,11 @@ public sealed class GameSession : ITestPlayTargetProvider
         HitResolved = null;
         MechDefeated = null;
         CombatEnded = null;
+        ParticipantRespawned = null; ResolveRespawnPosition = null;
         foreach (var mech in mechs) if (mech.Controller != null) mech.Controller.StopTestPlay();
         snapshots.Clear();
         // Include projectiles created outside a controller fixture; wait for deferred Destroy.
+        attackGenerations.Clear();
         var pending = new List<GameObject>();
         foreach (var p in projectiles)
         {

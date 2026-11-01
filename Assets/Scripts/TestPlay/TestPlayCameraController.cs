@@ -8,6 +8,8 @@ public class TestPlayCameraController : MonoBehaviour
     public FreeCam editorCamera;
 
     [Header("Original-style follow")]
+    [Tooltip("原作の通常視点式（距離4、距離依存pitch、ロック旋回8度/tick）を使用。旧調整値は互換用に保持。")]
+    public bool useOriginalFollow = true;
     public bool useLockTargetWhenAvailable = true;
     public float playerPivotHeight = 1.4f;
     public float targetPivotHeight = 1.2f;
@@ -110,6 +112,9 @@ public class TestPlayCameraController : MonoBehaviour
     Vector3 savedPosition;
     Quaternion savedRotation;
     float savedFieldOfView;
+    float savedNearClipPlane;
+    Vector3 originalViewVector;
+    int originalFollowTick;
     bool savedEditorCameraEnabled;
     bool savedEditorCameraCanMove;
     Vector3 followPosition;
@@ -253,6 +258,7 @@ public class TestPlayCameraController : MonoBehaviour
         savedPosition = controlledCamera.transform.position;
         savedRotation = controlledCamera.transform.rotation;
         savedFieldOfView = controlledCamera.fieldOfView;
+        savedNearClipPlane = controlledCamera.nearClipPlane;
         savedEditorCameraEnabled = editorCamera != null && editorCamera.enabled;
         savedEditorCameraCanMove = editorCamera != null && editorCamera.canMove;
 
@@ -267,11 +273,16 @@ public class TestPlayCameraController : MonoBehaviour
         usingLockTarget = false;
         positionVelocity = Vector3.zero;
         hasPreviousPlayerPivot = false;
+        originalViewVector = Vector3.zero;
+        originalFollowTick = controller != null ? controller.CameraEffectTick : 0;
         movementReferenceForward = Vector3.zero;
         hasMovementReference = false;
         OriginalShakeTicks = 0; originalShakeOffset = 0; originalShakeNegative = false;
         if (overrideFieldOfView)
+        {
             controlledCamera.fieldOfView = fieldOfView;
+            controlledCamera.nearClipPlane = .1f;
+        }
 
         Transform playerRoot = GetPlayerRoot();
         if (playerRoot != null)
@@ -296,6 +307,7 @@ public class TestPlayCameraController : MonoBehaviour
         {
             controlledCamera.transform.SetPositionAndRotation(savedPosition, savedRotation);
             controlledCamera.fieldOfView = savedFieldOfView;
+            controlledCamera.nearClipPlane = savedNearClipPlane;
         }
 
         if (editorCamera != null)
@@ -310,6 +322,11 @@ public class TestPlayCameraController : MonoBehaviour
     {
         if (controlledCamera == null)
             return;
+        if (useOriginalFollow)
+        {
+            UpdateOriginalFollowCamera(playerRoot, deltaTime);
+            return;
+        }
 
         Vector3 playerPivot = playerRoot.position + Vector3.up * playerPivotHeight;
         Transform lockTarget = GetLockTarget();
@@ -375,7 +392,65 @@ public class TestPlayCameraController : MonoBehaviour
         // これによりカメラのSmoothDamp/Slerpが自機の旋回入力へ1フレーム遅れて帰還しない。
         movementReferenceForward = horizontalForward;
         hasMovementReference = true;
+        // SmoothDamp may still be behind a newly encountered wall. Constrain the
+        // actual displayed position too, rather than only its destination.
+        followPosition = ResolveObstaclePosition(playerPivot, followPosition, playerRoot, lockTarget);
         ApplyCameraEffect(deltaTime);
+    }
+
+    void UpdateOriginalFollowCamera(Transform root, float deltaTime)
+    {
+        Transform target = GetLockTarget();
+        usingLockTarget = target != null;
+        Vector3 wanted = target != null
+            ? controller.CameraLockPivot(target) - controller.CameraEffectPivot
+            : FlattenDirection(root.forward, Vector3.forward) * 20f;
+        float distance = wanted.magnitude;
+        if (distance < .0001f) { wanted = FlattenDirection(root.forward, Vector3.forward); distance = 1; }
+        int now = controller.CameraEffectTick;
+        int steps = Mathf.Max(0, now - originalFollowTick);
+        bool snap = !hasPreviousPlayerPivot || deltaTime <= 0 ||
+            (teleportSnapDistance > 0 && Vector3.Distance(previousPlayerPivot, root.position) >= teleportSnapDistance);
+        if (snap || steps > 0)
+            originalViewVector = CalculateOriginalLockVector(originalViewVector, wanted, steps, snap);
+        originalFollowTick = now;
+        Pose pose = CalculateOriginalFollowPose(root.position, originalViewVector);
+        // Unity代替: PhysX avoidance, with the logical input basis kept independent.
+        followPosition = ResolveObstaclePosition(controller.CameraEffectPivot, pose.position, root, target);
+        followRotation = pose.rotation;
+        previousPlayerPivot = root.position;
+        hasPreviousPlayerPivot = true;
+        if (TryBuildLogicalMovementForward(root, out var basis))
+        { movementReferenceForward = basis; hasMovementReference = true; }
+        ApplyCameraEffect(deltaTime);
+    }
+
+    public static Vector3 CalculateOriginalLockVector(Vector3 previous, Vector3 wanted, int ticks, bool snap)
+    {
+        // 原作確定: 004ba1c0 uses this dot threshold, then clamps elevation to 45deg.
+        float distance = wanted.magnitude;
+        if (distance < .0001f) return previous.sqrMagnitude > .000001f ? previous : Vector3.forward;
+        Vector3 direction = wanted / distance;
+        if (direction.y > .785385f && direction.y < 1f)
+            direction = (FlattenDirection(direction, Vector3.forward) + Vector3.up).normalized;
+        float dot = previous.sqrMagnitude > .000001f ? Vector3.Dot(previous.normalized, direction) : 1f;
+        if (snap || dot >= .9998f || dot <= -1f) return direction * distance;
+        return Vector3.RotateTowards(previous.normalized, direction,
+            8f * Mathf.Deg2Rad * Mathf.Max(0, ticks), 0f) * distance;
+    }
+
+    public static Pose CalculateOriginalFollowPose(Vector3 root, Vector3 targetVector)
+    {
+        // 原作確定: 004c9730 normal branch; +DBC defaults to .7 (decompile L70514).
+        // root/Body_d mapping and Quaternion construction are Unity adapters.
+        Vector3 direction = targetVector;
+        direction.y -= targetVector.magnitude / 4f + 1f;
+        if (direction.sqrMagnitude < .000001f) direction = Vector3.forward;
+        direction.Normalize();
+        Vector3 up = Mathf.Abs(Vector3.Dot(direction, Vector3.up)) > .9848f ? Vector3.forward : Vector3.up;
+        Quaternion rotation = Quaternion.LookRotation(direction, up);
+        return new Pose(root - direction * 4f + Vector3.up * (.7f * 1.1f) +
+            rotation * Vector3.up * (.7f * 1.3f), rotation);
     }
 
     bool TryBuildLogicalMovementForward(Transform playerRoot, out Vector3 forward)
@@ -461,6 +536,7 @@ public class TestPlayCameraController : MonoBehaviour
         float nearestDistance = distance;
         for (int i = 0; i < hitCount; i++)
         {
+            if (obstacleHits[i].collider is CharacterController) continue;
             Transform hitTransform = obstacleHits[i].collider != null ? obstacleHits[i].collider.transform : null;
             if (hitTransform == null || IsPartOf(hitTransform, playerRoot) || IsPartOf(hitTransform, lockTarget))
                 continue;
@@ -470,7 +546,8 @@ public class TestPlayCameraController : MonoBehaviour
         if (nearestDistance >= distance)
             return desiredPosition;
 
-        float resolvedDistance = Mathf.Max(minimumCameraDistance, nearestDistance - collisionPadding);
+        // A comfort minimum must never push the eye through the blocking surface.
+        float resolvedDistance = Mathf.Max(0.01f, nearestDistance - collisionPadding);
         resolvedDistance = Mathf.Min(resolvedDistance, distance);
         return pivot + offset.normalized * resolvedDistance;
     }

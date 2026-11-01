@@ -49,7 +49,8 @@ public enum TestPlaySessionReactionPhase
     Knockback,
     Downed,
     Recovering,
-    Defeated
+    Defeated,
+    Ukemi
 }
 
 public struct TestPlaySessionReactionInput

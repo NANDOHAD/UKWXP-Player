@@ -265,9 +265,14 @@ public class RoboStructure : MonoBehaviour
             }
             if (data.Length > 0)
             {
-                string data1 = System.Text.Encoding.GetEncoding("utf-8").GetString(data);
-                data1 = XfileStringConverter(data1);
-                byte[] data3 = System.Text.Encoding.GetEncoding("utf-8").GetBytes(data1);
+                // X supports binary/compressed payloads as well as text. Decoding
+                // binary tokens as UTF8 irreversibly corrupts e.g. fireBB.x.
+                // Keep non-text bytes intact for Assimp; text keeps the existing
+                // coordinate conversion. This changes no source file or cipher key.
+                string header = System.Text.Encoding.UTF8.GetString(data, 0, Math.Min(data.Length, 64));
+                bool textX = Regex.IsMatch(header, @"\A\uFEFF?\s*xof\s+\d{4}txt", RegexOptions.IgnoreCase);
+                string data1 = textX ? XfileStringConverter(System.Text.Encoding.UTF8.GetString(data)) : null;
+                byte[] data3 = textX ? System.Text.Encoding.UTF8.GetBytes(data1) : data;
                 using var ms = new MemoryStream(data3);
                 Assimp.Scene scen = null;
                 bool mirrorZ = IsTextFloat32Xfile(data1);

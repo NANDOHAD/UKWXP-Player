@@ -27,6 +27,10 @@ public partial class TestPlayController : MonoBehaviour
     public bool SessionModelVisible { get; private set; } = true;
     public int SessionHitEffectSpawnCount { get; private set; }
     public int SessionDefeatEffectSpawnCount { get; private set; }
+    // Unity gameplay rule: downed and get-up poses cannot receive another hit.
+    public bool IsHitInvulnerable => StockProtected || state.GetInt(158) > 0 ||
+        SessionReactionPhase == TestPlaySessionReactionPhase.Downed ||
+        SessionReactionPhase == TestPlaySessionReactionPhase.Recovering;
     bool sessionReactionActive;
     int sessionReactionTicks;
     bool sessionReactionScriptActive, sessionReactionBlockEntered;
@@ -40,7 +44,7 @@ public partial class TestPlayController : MonoBehaviour
         Vector3 forward = Vector3.ProjectOnPlane(snapshot.Rotation * Vector3.forward, Vector3.up);
         var defense = TestPlayCombatCore.ResolveDefenseHit(new TestPlayDefenseHitInput {
             collisionKind = hit.collisionKind, attackFlag = hit.attackFlag,
-            shieldGuardValue = shieldGuard, hitAcceptanceBlockTicks = state.GetInt(158),
+            shieldGuardValue = shieldGuard, hitAcceptanceBlockTicks = IsHitInvulnerable ? Mathf.Max(1, state.GetInt(158)) : 0,
             reflectionProbabilityPercent = laserReflectValue, reflectionRoll = reflectionRoll,
             defenderForwardDotToAttacker = toAttacker.sqrMagnitude > 0.000001f && forward.sqrMagnitude > 0.000001f
                 ? Vector3.Dot(forward.normalized, toAttacker.normalized) : -1,
@@ -73,6 +77,8 @@ public partial class TestPlayController : MonoBehaviour
         }
         if (ResolveSupportDefense(ref hit, melee)) return hit;
         currentHP = Mathf.Max(0, currentHP - Mathf.Max(0, hit.damage));
+        if (currentHP <= 0) ReleaseCaptureLinks();
+        else if ((hit.attackFlag & 32) != 0 && capturedBy != null) capturedBy.ReleaseCapturedVictim();
         bool bullet = hit.collisionKind == TestPlayAttackCollisionKind.OriginalType6 ||
                       hit.collisionKind == TestPlayAttackCollisionKind.OriginalType11;
         // Cannon contact owns its explosion at the projectile contact, including guard.
@@ -87,6 +93,7 @@ public partial class TestPlayController : MonoBehaviour
         LastSessionImpactForce = hit.impactForce;
         LastSessionDownValue = hit.down;
         LastSessionCollisionKind = hit.collisionKind;
+        if (IsCaptured) return hit;
         TestPlaySessionReactionDecision reaction = TestPlayCombatCore.ResolveSessionReaction(
             new TestPlaySessionReactionInput {
                 accumulatedDown = SessionAccumulatedDown,
@@ -125,6 +132,7 @@ public partial class TestPlayController : MonoBehaviour
 
     void BeginSessionReaction(int reactionState, TestPlaySessionReactionDecision decision)
     {
+        ReleaseCapturedVictim();
         if (decision.defeated && !SessionDefeated) sessionDefeatCameraTicks = 0;
         SessionDefeated = decision.defeated;
         if (sessionReactionActive && !SessionDefeated &&
@@ -200,6 +208,8 @@ public partial class TestPlayController : MonoBehaviour
     void TickSessionReactionPose()
     {
         if (sessionAnimationHitStopped || !sessionReactionActive) return;
+        if (SessionReactionPhase == TestPlaySessionReactionPhase.Ukemi) { TickOriginalUkemi(); return; }
+        if (TryStartOriginalUkemi()) return;
         TickSessionReactionScript(true);
         sessionReactionTicks++;
         actionTick++;
@@ -260,6 +270,7 @@ public partial class TestPlayController : MonoBehaviour
     void ApplySessionReactionMotion()
     {
         if (robo == null || robo.root == null) return;
+        if (StockLifeRetired) { velocity = Vector3.zero; verticalFallSpeed = 0; return; }
         // Unity reaction adapter owns knockback velocity, gravity and landing.
         // Evaluating reaction ANI for camera/presentation must not additionally
         // integrate its Force/GvEnable/vF_Multi over that combat impulse. Retain
@@ -330,6 +341,7 @@ public partial class TestPlayController : MonoBehaviour
         sessionInput = input;
         SetSampledInput(input.Effective);
         SimulateOriginalTick();
+        TickRetiredStockVisual();
     }
 
     internal void ValidateSessionLock()
@@ -559,6 +571,8 @@ public partial class TestPlayController : MonoBehaviour
 
     [Header("Grounding")]
     public bool useColliderGrounding = true;
+    [Tooltip("待機姿勢の機体モデルからコライダーを自動設定。武器を除外し、攻撃中も寸法を維持します。無効時／モデル未取得時は下記の手動寸法を使用。")]
+    public bool fitCharacterControllerToMech = true;
     public float characterControllerRadius = 0.7f;
     public float characterControllerHeight = 2.4f;
     public Vector3 characterControllerCenter = new Vector3(0f, 1.2f, 0f);
@@ -812,6 +826,11 @@ public partial class TestPlayController : MonoBehaviour
     int transitionTick;
     int transitionTickTotal;
     CharacterController groundingController;
+    GameObject collisionShapeRoot;
+    ani2 collisionShapeAni;
+    bool collisionShapeSampled;
+    bool hasMechCollisionBounds;
+    Bounds mechCollisionBounds;
     CollisionFlags groundingCollisionFlags;
     float simulationAccumulator;
     int sampledDirectionInput;
@@ -916,6 +935,7 @@ public partial class TestPlayController : MonoBehaviour
     // Unity HUD denominator: the last executed AttackDelay, never a fixed cooldown.
     readonly int[] attackCooldownDurations = new int[5];
     readonly List<TestPlayMeleeAttackState> activeMeleeAttacks = new List<TestPlayMeleeAttackState>();
+    bool meleeSwingPresentationChecked;
     readonly List<ActiveSwordBeam> activeSwordBeams = new List<ActiveSwordBeam>();
     readonly List<ActiveWindLineEffect> activeWindLineEffects = new List<ActiveWindLineEffect>();
     readonly List<ActiveWindRing2Effect> activeWindRing2Effects = new List<ActiveWindRing2Effect>();
@@ -1112,8 +1132,15 @@ public partial class TestPlayController : MonoBehaviour
         // The shared 60 Hz clock also advances reloads during damage reactions.
         if (currentHP > 0f && !SessionDefeated)
             UpdateOriginalAttackCooldowns();
+        if (IsCaptured && currentHP > 0f && !SessionDefeated)
+        {
+            TickCapturedPose(animationHitStopped);
+            simulatingCombatTick = simulatingPresentationTick = false;
+            return;
+        }
         if (session != null && (currentHP <= 0 || sessionReactionActive || SessionDefeated))
         {
+            UpdateInputState();
             if (currentHP <= 0 && !SessionDefeated)
             {
                 TestPlaySessionReactionDecision defeat = TestPlayCombatCore.ResolveSessionReaction(
@@ -1132,6 +1159,7 @@ public partial class TestPlayController : MonoBehaviour
                 if (!animationHitStopped) RecoverOriginalActionEnergy();
             }
             TickSessionReactionPose();
+            if (!animationHitStopped && currentHP > 0f) TickSubScripts();
             ConsumeLatchedInput();
             simulatingCombatTick = simulatingPresentationTick = false;
             return;
@@ -1160,6 +1188,7 @@ public partial class TestPlayController : MonoBehaviour
         UpdateActionFromInput();
         if (!animationHitStopped)
             TickAnimation();
+        TickSubScripts();
         TickActiveMeleeAttacks();
         TickActiveSwordBeams();
         TickActiveThunderEffects();
@@ -1185,8 +1214,10 @@ public partial class TestPlayController : MonoBehaviour
         bool animationHitStopped = hitStopTicks > 0;
         hitStopTicks = TestPlayCombatCore.TickPositiveTimer(hitStopTicks);
         meleeGuardFeedbackTicks = TestPlayCombatCore.TickPositiveTimer(meleeGuardFeedbackTicks);
+        guardCooldownTicks = TestPlayCombatCore.TickPositiveTimer(guardCooldownTicks);
         if (state != null)
         {
+            state.SetInt(153, TestPlayCombatCore.TickPositiveTimer(state.GetInt(153)));
             state.SetInt(157, TestPlayCombatCore.TickPositiveTimer(state.GetInt(157)));
             state.SetInt(158, TestPlayCombatCore.TickPositiveTimer(state.GetInt(158)));
         }
@@ -1223,6 +1254,7 @@ public partial class TestPlayController : MonoBehaviour
         presentationRuntime.Bind(this);
         presentationRuntime.AttachEmitters(robo != null && robo.root != null ? robo.root.transform : null);
 
+        collisionShapeSampled = false;
         EnsureGroundingController();
         state.ResetDefaults();
         ResetRuntimeFlags();
@@ -1239,6 +1271,7 @@ public partial class TestPlayController : MonoBehaviour
             hudRuntime.ShowHud();
         }
         ChangeAnimation(idleAction);
+        ExecuteStartupScript();
         EnsureCameraController();
         cameraController?.EnterTestPlayCamera(this);
     }
@@ -1308,6 +1341,7 @@ public partial class TestPlayController : MonoBehaviour
     public void StopTestPlay()
     {
         playModeActive = false;
+        ReleaseCaptureLinks();
         ClearTargetLock();
         cameraController?.ExitTestPlayCamera();
         velocity = Vector3.zero;
@@ -1399,6 +1433,10 @@ public partial class TestPlayController : MonoBehaviour
         if (!restartSameAction && currentAnimation != null && currentAnimationIndex == actionId)
             return;
 
+        if (logicalActionId != 21) guardShotActive = false;
+        if (logicalActionId != guardAction) guardAnimationFinished = false;
+        if (IsCurrentAction(guardAction) && logicalActionId != guardAction) shieldGuard = 0;
+
         if (logicalActionId != airIdleAction)
             ClearStepRecovery();
 
@@ -1413,10 +1451,21 @@ public partial class TestPlayController : MonoBehaviour
         if (logicalActionId != boostShotAction && !TestPlayTransformationCore.IsAttack(logicalActionId))
             boostShotContinuation = null;
 
+        // Unity locomotion boundary: numeric Move=0 intentionally retains an ANI
+        // axis, but a lateral special dash must not become the next walk speed.
+        // Reset only on entry to walking; keep VM/block/airborne retention intact.
+        if (logicalActionId == moveAction && !IsCurrentAction(moveAction))
+        {
+            moveCommand.x = moveCommand.z = 0f;
+            pendingDrivenHorizontalVelocity = Vector3.zero;
+            hasPendingDrivenHorizontalVelocity = false;
+        }
+
         currentActionSelection = selection;
         currentAnimationIndex = actionId;
         currentAnimation = robo.ani.animations[actionId];
         currentScriptAnimation = robo.ani.animations[selection.scriptActionId];
+        meleeSwingPresentationChecked = false;
         currentAnimationName = currentAnimation != null ? currentAnimation.name : "";
         scriptedMoveRetention = GetScriptedMoveRetention(logicalActionId);
         SyncAniScriptExecutionChannel(actionId);
@@ -1666,6 +1715,21 @@ public partial class TestPlayController : MonoBehaviour
 
     void FinishCurrentAnimation()
     {
+        if (IsCurrentAction(guardAction))
+        {
+            guardAnimationFinished = true;
+            if (state.GetInt(157) == 0) FinishOriginalGuard();
+            else HoldCurrentAnimationAtLastPose();
+            return;
+        }
+        if (guardShotActive && IsCurrentAction(21))
+        {
+            guardShotActive = false;
+            shieldGuard = 0;
+            if (airborneFlag) ChangeAnimation(airIdleAction);
+            else StartGroundRecoverySequence(landingAction);
+            return;
+        }
         if (attackSequenceActive)
         {
             FinishNormalAttackSequence();
@@ -2090,9 +2154,14 @@ public partial class TestPlayController : MonoBehaviour
         }
 
         bool forceAirborne = ShouldForceAirborneByAction();
+        bool wasSupported = groundedFlag && !airborneFlag;
         Vector3 positionBefore = root.position;
         groundingCollisionFlags = groundingController.Move(requestedMove);
         bool controllerGrounded = groundingController.isGrounded || (groundingCollisionFlags & CollisionFlags.Below) != 0;
+        // 原作 004b1fa0 keeps ground within a small drop. Unity adapter: probe only
+        // previously supported, non-rising motion; never magnetize jumps or ledges.
+        if (!controllerGrounded && wasSupported && !forceAirborne && requestedMove.y <= .00001f && velocity.y <= 0f)
+            controllerGrounded = TryFollowSmallGroundStep();
         if ((groundingCollisionFlags & CollisionFlags.Above) != 0)
         {
             if (velocity.y > 0f)
@@ -2132,16 +2201,73 @@ public partial class TestPlayController : MonoBehaviour
 
         float radius = Mathf.Max(0.01f, characterControllerRadius);
         float height = Mathf.Max(characterControllerHeight, radius * 2f + 0.01f);
+        Vector3 center = characterControllerCenter;
+        if (fitCharacterControllerToMech)
+        {
+            if (!collisionShapeSampled || collisionShapeRoot != robo.root || collisionShapeAni != robo.ani)
+            {
+                collisionShapeRoot = robo.root;
+                collisionShapeAni = robo.ani;
+                collisionShapeSampled = true;
+                hasMechCollisionBounds = TestPlayMechCollisionShape.TryGetStandingBounds(
+                    robo, RuntimeSptData, ResolveActionSelection(idleAction).poseActionId, out mechCollisionBounds);
+            }
+            if (hasMechCollisionBounds)
+            {
+                // Keep the reference feet/head height. An upright capsule approximates wide wings;
+                // allowing their span to increase height would lift the feet off the floor.
+                height = mechCollisionBounds.size.y;
+                radius = Mathf.Clamp(Mathf.Max(mechCollisionBounds.extents.x, mechCollisionBounds.extents.z),
+                    0.01f, height * 0.5f);
+                center = mechCollisionBounds.center;
+            }
+        }
+        float skinWidth = Mathf.Clamp(characterControllerSkinWidth, 0.001f,
+            fitCharacterControllerToMech && hasMechCollisionBounds ? radius * 0.1f : radius);
+        if (fitCharacterControllerToMech && hasMechCollisionBounds)
+        {
+            // Unity adapter, measured on 6000.6: Move stops skinWidth world units above
+            // a flat floor. Raise the capsule within the model so its reference feet
+            // reach the floor, retaining the contact margin that prevents sticking.
+            // Derive from the cached center each time; never accumulate the offset.
+            float verticalScale = Mathf.Max(0.0001f, Mathf.Abs(robo.root.transform.lossyScale.y));
+            center.y += skinWidth / verticalScale;
+        }
         groundingController.radius = radius;
         groundingController.height = height;
-        groundingController.center = characterControllerCenter;
-        groundingController.skinWidth = Mathf.Clamp(characterControllerSkinWidth, 0.001f, radius);
+        groundingController.center = center;
+        groundingController.skinWidth = skinWidth;
         groundingController.stepOffset = Mathf.Clamp(characterControllerStepOffset, 0f, height);
         groundingController.slopeLimit = characterControllerSlopeLimit;
         groundingController.detectCollisions = true;
         groundingController.enableOverlapRecovery = true;
 
         return groundingController.enabled;
+    }
+
+    bool TryFollowSmallGroundStep()
+    {
+        var cc = groundingController;
+        Vector3 scale = cc.transform.lossyScale;
+        float radius = cc.radius * Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.z));
+        float half = Mathf.Max(radius, cc.height * Mathf.Abs(scale.y) * .5f);
+        Vector3 bottom = cc.transform.TransformPoint(cc.center) - Vector3.up * (half - radius);
+        float inset = Mathf.Min(radius * .1f, .03f);
+        float range = cc.stepOffset * Mathf.Abs(scale.y) + cc.skinWidth + inset + .01f;
+        // The reduced sphere starts outside the skin contact and rejects vertical walls.
+        var hits = Physics.SphereCastAll(bottom, Mathf.Max(.001f, radius - inset), Vector3.down,
+            range, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+        float nearest = float.PositiveInfinity;
+        foreach (var hit in hits)
+        {
+            if (hit.collider == cc || hit.collider is CharacterController ||
+                hit.transform.IsChildOf(cc.transform) || hit.normal.y < Mathf.Cos(cc.slopeLimit * Mathf.Deg2Rad)) continue;
+            nearest = Mathf.Min(nearest, hit.distance);
+        }
+        if (float.IsPositiveInfinity(nearest)) return false;
+        var flags = cc.Move(Vector3.down * Mathf.Max(.001f, nearest + cc.skinWidth));
+        groundingCollisionFlags |= flags;
+        return cc.isGrounded || (flags & CollisionFlags.Below) != 0;
     }
 
     void SampleInputFrame()
@@ -2211,6 +2337,7 @@ public partial class TestPlayController : MonoBehaviour
         state.SetInt(192, shotKeyHeld ? 1 : 0);
         state.SetInt(193, meleeKeyHeld ? 1 : 0);
         state.SetInt(194, sampledGuardKeyHeld || latchedGuardKeyPress ? 1 : 0);
+        if (state.GetInt(194) == 0) guardInputLatched = false;
         // Original +0x53 is consumed only after dash c38 > 5. An early held
         // V becomes eligible at tick 6; it must not continuously restart flight.
         previousTransformKeyHeld = state.GetInt(194) != 0;
@@ -2414,6 +2541,12 @@ public partial class TestPlayController : MonoBehaviour
 
     void UpdateActionFromInput()
     {
+        if (UpdateOriginalGuard()) return;
+        if (guardShotActive && IsCurrentAction(21))
+        {
+            if (currentEnergy <= 0) FinishCurrentAnimation();
+            return;
+        }
         if (IsTransformed)
         {
             // FUN_004dfcb0: subtrack attacks keep the flight callback and defer
@@ -2449,7 +2582,11 @@ public partial class TestPlayController : MonoBehaviour
         previousAirborneFlag = airborneFlag;
 
         if (landingSequenceActive)
+        {
+            if (IsCurrentAction(stepLandingAction) && actionTick > 10 && TryStartOriginalGuard())
+                landingSequenceActive = false;
             return;
+        }
 
         if (IsCurrentAction(boostAction) && boostMotionActive && actionTick > 5 &&
             previousTransformKeyHeld && !transformKeyLatched && !ShouldEndOriginalStyleBoost())
@@ -2481,6 +2618,10 @@ public partial class TestPlayController : MonoBehaviour
             }
             return;
         }
+
+        if ((CanStartActionFromCurrent() || IsCurrentAction(riseAction) || IsAirborneLocomotionAction(currentAnimationIndex) ||
+             (stepSequenceActive && IsStepAction(currentAnimationIndex))) &&
+            TryStartOriginalGuard()) return;
 
         if (stepSequenceActive && IsStepAction(currentAnimationIndex))
             return;
@@ -2731,6 +2872,27 @@ public partial class TestPlayController : MonoBehaviour
 
     void StartNormalAttackAction(int actionId)
     {
+        if ((IsCurrentAction(moveAction) || IsStepAction(GetLogicalActionId(currentAnimationIndex))) &&
+            (IsShotAttackAction(actionId) || actionId == switchToGunAction))
+        {
+            // User-requested behavior / Unity adapter: an accepted walking/step
+            // shot stops horizontal locomotion immediately, including X's gun
+            // switch. Do not carry locomotion's persistent Move or jump inertia
+            // into the shot. Keep vertical physics and the new ANI's commands.
+            moveCommand.x = moveCommand.z = 0f;
+            forceCommand.x = forceCommand.z = 0f;
+            velocity.x = velocity.z = 0f;
+            pendingDrivenHorizontalVelocity = Vector3.zero;
+            hasPendingDrivenHorizontalVelocity = false;
+        }
+
+        // User-requested Unity behavior: an accepted dash shot holsters the sword
+        // immediately, including the rear shot (103) that stops the dash.
+        // Reuse ChangeWeapon's state, model visibility and sword-beam cleanup.
+        if (IsCurrentAction(boostAction) &&
+            (actionId == boostShotAction || actionId == 107 || actionId == 108 || actionId == 103))
+            SetHeldWeapon("GUN");
+
         bool transformedSubtrack = IsTransformed && TestPlayTransformationCore.IsAttack(actionId) &&
             TestPlayTransformationCore.AttackType(robo.ani.animations[actionId]) != 2;
         boostShotContinuation = (IsCurrentAction(boostAction) && boostMotionActive &&
@@ -2843,15 +3005,24 @@ public partial class TestPlayController : MonoBehaviour
             if (transformed ? !ShouldEndTransformation(true) : !ShouldEndOriginalStyleBoost())
             {
                 RecordCombatTransition(continuation.selection.logicalActionId, TestPlayCombatDecisionReason.AttackFinished);
-                ChangeAnimation(continuation.selection, true);
+                // Resolve the resumed pose from the current weapon mode. A sword
+                // dash must not restore its sword pose after holstering to shoot.
+                var resumedSelection = transformed ? continuation.selection : ResolveActionSelection(boostAction);
+                ChangeAnimation(resumedSelection, true);
                 ResetOriginalBlockState();
                 actionTick = continuation.elapsed;
-                scriptIndex = continuation.scriptIndex; scriptTick = continuation.scriptTick;
-                frameIndex = continuation.frameIndex; frameTime = continuation.frameTime;
-                executeScriptRepeatedly = continuation.repeat;
-                scriptRepeatInterval = continuation.repeatInterval;
-                scriptRepeatCounter = continuation.repeatCounter;
-                animeLoop = continuation.loop; animationPoseHeldAtEnd = continuation.held;
+                if (resumedSelection.scriptActionId == continuation.selection.scriptActionId)
+                {
+                    scriptIndex = continuation.scriptIndex; scriptTick = continuation.scriptTick;
+                    executeScriptRepeatedly = continuation.repeat;
+                    scriptRepeatInterval = continuation.repeatInterval;
+                    scriptRepeatCounter = continuation.repeatCounter;
+                }
+                if (resumedSelection.poseActionId == continuation.selection.poseActionId)
+                {
+                    frameIndex = continuation.frameIndex; frameTime = continuation.frameTime;
+                    animeLoop = continuation.loop; animationPoseHeldAtEnd = continuation.held;
+                }
                 moveCommand = continuation.move; forceCommand = continuation.force;
                 moveLocked = continuation.locked; gvEnable = continuation.gravity;
                 scriptedMoveRetention = continuation.retention; vFMulti = continuation.multiplier;
@@ -2892,7 +3063,6 @@ public partial class TestPlayController : MonoBehaviour
 
     int GetHeldActionFromInput()
     {
-        if (state.GetInt(194) != 0) return guardAction;
         if (IsBoostInputHeld() && HasMovementEnergy()) return boostAction;
         if (riseKeyHeld)
             return airborneFlag || riseSequenceActive || IsAirborneLocomotionAction(currentAnimationIndex)
@@ -3047,7 +3217,9 @@ public partial class TestPlayController : MonoBehaviour
         ReconcileAuxiliaryEnergyState();
 
         float delta = 0f;
-        if (meleeApproachActive && currentAnimationIndex == meleeAction)
+        if (IsCurrentAction(guardAction))
+            delta = -5f;
+        else if (meleeApproachActive && currentAnimationIndex == meleeAction)
             delta = -Mathf.Max(0f, meleeApproachEnergyPerTick);
         else if (stepSequenceActive && IsStepAction(currentAnimationIndex))
             delta = -Mathf.Max(0f, stepEnergyPerTick);
@@ -3110,7 +3282,7 @@ public partial class TestPlayController : MonoBehaviour
         else if (action == moveAction) amount = 2f;
         else if (action == landingAction || action == stepLandingAction || action == 16) amount = 3f;
         else if (action == 13 || action == 14 || action == 15 || action == 17) amount = 2f;
-        else if (action == riseStartAction || action == riseAction || action == airMoveAction ||
+        else if (action == guardAction || action == riseStartAction || action == riseAction || action == airMoveAction ||
                  action == airIdleAction || IsStepAction(currentAnimationIndex) ||
                  action == boostAction || action == 23 || action == 25 || action == 26 || IsShotAttackAction(currentAnimationIndex) ||
                  (action == meleeAction && meleeApproachActive)) amount = 1f;
@@ -4148,7 +4320,7 @@ public partial class TestPlayController : MonoBehaviour
     // C2 observation adapter: derive D58 categories from executing state, never
     // confuse reaction-only state[156] with the full original behavior category.
     internal int CpuBehavior => SessionDefeated ? 6 : sessionReactionActive
-        ? (SessionReactionPhase == TestPlaySessionReactionPhase.Downed ? 6 : 3)
+        ? (SessionReactionPhase == TestPlaySessionReactionPhase.Ukemi ? 0 : SessionReactionPhase == TestPlaySessionReactionPhase.Downed ? 6 : 3)
         : stepSequenceActive ? 1 : boostMotionActive ? 7 : landingSequenceActive ? 2
         : meleeApproachActive ? 8 : attackSequenceActive
         ? (IsMeleeAttackAction(CurrentActionSelection.logicalActionId) ? 5 : 12)
@@ -4245,6 +4417,7 @@ public partial class TestPlayController : MonoBehaviour
         SetAirborneFlag(airborne);
         groundedFlag = !airborne;
         ChangeAnimation(airborne ? airIdleAction : idleAction);
+        ExecuteStartupScript();
     }
 
     /// <summary>
@@ -4381,6 +4554,9 @@ public partial class TestPlayController : MonoBehaviour
 
     void RecordCombatHit(TestPlayCombatHitResult hit)
     {
+        // 004b27a0: melee hit flag 20 ticks; projectile callback uses 10.
+        if (hit.decision == TestPlayCombatHitDecision.Damaged)
+            state.SetInt(153, hit.collisionKind == TestPlayAttackCollisionKind.OriginalType57 ? 20 : 10);
         Vector3 horizontalImpact = Vector3.ProjectOnPlane(hit.impactForce, Vector3.up);
         RecordCombatEvent(new TestPlayCombatTraceEvent
         {
@@ -4624,8 +4800,15 @@ public partial class TestPlayController : MonoBehaviour
             Debug.Log($"[TestPlayCommand] A{currentAnimationIndex} S{scriptIndex}: {rawLine.Trim()}");
 
         RaiseRuntimeEvent(TestPlayRuntimeEventType.Command, name, args);
+        if (HandleSubScriptControl(key, args)) return;
         switch (key)
         {
+            case "rnd":
+                ApplyScriptRandom(args);
+                break;
+            case "runsubscript":
+                if (args.Count >= 2) StartSubScript(args[0].AsInt(), args[1].AsInt());
+                break;
             case "setextparam":
                 // 004b76e0: ten integer values, snapshotted by type57 constructor.
                 for (int i = 0; i < contactParameters.Length; i++)
@@ -4710,7 +4893,9 @@ public partial class TestPlayController : MonoBehaviour
                 ResetScriptRepeatState();
                 abortScriptExecution = true;
                 break;
-            case "goposeindex": if (args.Count > 0) frameIndex = Mathf.Max(0, args[0].AsInt()); frameTime = 0f; break;
+            case "goposeindex":
+                ApplyOriginalPoseJump(args);
+                break;
             case "changeanime":
                 if (args.Count > 0)
                 {
@@ -4747,6 +4932,7 @@ public partial class TestPlayController : MonoBehaviour
             case "catchchara":
                 // CatchLastChara is the original input token. CatchChara remains an alias
                 // for MODs created against the earlier Unity implementation.
+                HandleCatchLastChara(args);
                 break;
             default:
                 LogUnhandled("Command: " + name + " raw=" + rawLine.Trim());
@@ -4843,6 +5029,30 @@ public partial class TestPlayController : MonoBehaviour
         return value.AsFloat(current);
     }
 
+    void ApplyOriginalPoseJump(List<TestPlayScriptValue> args)
+    {
+        if (args.Count < 2) return;
+        // Original confirmed: opcode 0x21 -> FUN_004b7bd0 passes (animation,
+        // pose) to FUN_00437fa0. -1 retains the current pose animation; the
+        // second argument is the frame, not a channel or interpolation flag.
+        // Keep the script/action cursor intact. Unity still has one pose track.
+        int animationId = args[0].AsInt();
+        if (animationId != -1)
+        {
+            if (robo?.ani?.animations == null || animationId < 0 ||
+                animationId >= robo.ani.animations.Count ||
+                (robo.ani.animations[animationId]?.frames?.Count ?? 0) == 0) return;
+            currentAnimation = robo.ani.animations[animationId];
+        }
+        int pose = args[1].AsInt();
+        // FUN_00437fa0 leaves the current pose position unchanged for < 0.
+        if (pose >= 0)
+        {
+            frameIndex = pose;
+            frameTime = 0f;
+        }
+    }
+
     void ApplyQueuedAimCommands()
     {
         Transform locked = GetLockedTargetTransform();
@@ -4873,9 +5083,9 @@ public partial class TestPlayController : MonoBehaviour
 
     void AlignVisibleFiringArm(int armId, Transform arm, bool requested, Transform locked, Vector3 targetPosition)
     {
-        if (!requested || locked == null || arm == null || visibleAimActions[armId] != currentAnimationIndex)
+        if (!requested || arm == null || visibleAimActions[armId] != currentAnimationIndex)
             visibleAimPoints[armId] = null;
-        if (!requested || locked == null || arm == null) return;
+        if (!requested || arm == null) return;
         foreach (var pending in pendingType1Shots)
         {
             if ((pending.payload.collisionKind == TestPlayAttackCollisionKind.OriginalType1 ||
@@ -4889,26 +5099,71 @@ public partial class TestPlayController : MonoBehaviour
         }
         var point = visibleAimPoints[armId];
         if (point?.BoneTr == null || !point.BoneTr.IsChildOf(arm)) return;
-        Vector3 direction = targetPosition - point.BoneTr.position;
+        Transform root = robo != null && robo.root != null ? robo.root.transform : transform;
+        Vector3 direction = locked != null ? targetPosition - point.BoneTr.position : root.forward;
         if (direction.sqrMagnitude < .000001f ||
-            Vector3.Angle(point.WorldForward, direction) >= TestPlayCombatCore.OriginalType1InitialAimConeDegrees) return;
+            (locked == null && Vector3.Angle(point.WorldForward, direction) >=
+                TestPlayCombatCore.OriginalType1InitialAimConeDegrees)) return;
+
+        // Unity visual adapter: the projectile's original 20-degree launch cone
+        // is not a muzzle-to-target gate on rotating a whole limb. At short
+        // range that rotation also moves the muzzle. Allow only the additional
+        // parallax between the arm pivot and muzzle; retain the original cone
+        // in CombatCore and the existing unlocked limit.
+        float maximumCorrection = TestPlayCombatCore.OriginalType1InitialAimConeDegrees;
+        if (locked != null)
+            maximumCorrection += Vector3.Angle(targetPosition - arm.position, direction);
 
         // Unity visual adapter: FUN_004e8310's in-cone launch correction remains
         // in CombatCore. Apply its small residual to the visible firing limb
         // first, so the projectile cannot leave sideways from the gun. Reapply
         // after the ANI pose throughout this firing action (also between shots).
-        // Preserve the original joint solver, out-of-cone limits, WP local axes,
-        // and deliberately scattered attacks. Pivot motion requires iteration.
+        // Unity visual adapter: without a lock, use the mech's forward direction
+        // for the same small residual (real Gespenst firing pose: ~14 degrees).
+        // Rotate the visible limb first; never give unlocked bullets a target,
+        // initial target snap, or homing. Preserve the original joint solver,
+        // WP local axes and deliberately scattered attack types. Iteration also
+        // handles scaled transform hierarchies; do not leave an unconverged pose.
         Quaternion before = arm.rotation;
         for (int i = 0; i < 8; i++)
         {
-            direction = targetPosition - point.BoneTr.position;
+            direction = locked != null ? targetPosition - point.BoneTr.position : root.forward;
             if (direction.sqrMagnitude < .000001f) { arm.rotation = before; return; }
             if (Vector3.Angle(point.WorldForward, direction) < .01f) return;
-            arm.rotation = Quaternion.FromToRotation(point.WorldForward, direction) * arm.rotation;
-            if (Quaternion.Angle(before, arm.rotation) > TestPlayCombatCore.OriginalType1InitialAimConeDegrees)
+            Quaternion correction;
+            if (locked != null)
+            {
+                if (!TryResolveVisibleMuzzleRotation(arm.position, point.BoneTr.position,
+                    point.WorldForward, targetPosition, out correction))
+                { arm.rotation = before; return; }
+            }
+            else correction = Quaternion.FromToRotation(point.WorldForward, direction);
+            arm.rotation = correction * arm.rotation;
+            if (Quaternion.Angle(before, arm.rotation) > maximumCorrection)
             { arm.rotation = before; return; }
         }
+        if (Vector3.Angle(point.WorldForward, locked != null ? targetPosition - point.BoneTr.position : root.forward) >= .05f)
+            arm.rotation = before;
+    }
+
+    static bool TryResolveVisibleMuzzleRotation(Vector3 pivot, Vector3 muzzle,
+        Vector3 forward, Vector3 target, out Quaternion correction)
+    {
+        correction = Quaternion.identity;
+        Vector3 offset = muzzle - pivot, destination = target - pivot;
+        if (forward.sqrMagnitude < .000001f || destination.sqrMagnitude < .000001f) return false;
+        forward.Normalize();
+        // Rotate the entire muzzle ray about the shoulder: find the forward ray
+        // point having the same pivot distance as the target, then map it to the
+        // target. Unlike aiming from the old muzzle position, this accounts for
+        // its displacement in one step for a rigid limb. No original-EXE claim.
+        float along = Vector3.Dot(offset, forward);
+        float radialSquared = destination.sqrMagnitude - (offset.sqrMagnitude - along * along);
+        if (radialSquared < 0f) return false;
+        float travel = Mathf.Sqrt(radialSquared) - along;
+        if (travel < 0f) return false; // Target cannot be reached by the forward ray.
+        correction = Quaternion.FromToRotation(offset + forward * travel, destination);
+        return true;
     }
 
     Vector3 ResolveLockedAimTargetPosition(Transform locked)
@@ -6227,14 +6482,28 @@ public partial class TestPlayController : MonoBehaviour
             }, shotSoundId.ToString());
         }
         if (cannon) SpawnCannonPuff(spawnPosition, true, penetratingCannon);
+        if (payload.collisionKind == TestPlayAttackCollisionKind.OriginalType1 && presentationRuntime != null)
+        {
+            // User-requested Unity presentation: type 1 previously had no muzzle
+            // flash. External beamHit3 is reused; this is not an EXE effect claim.
+            var flash = presentationRuntime.CreateOriginalNamedTextureEffect("beamHit3.png",
+                spawnPosition, spawnRotation, Vector2.one * 0.65f, 0f, Color.white);
+            if (flash != null)
+            {
+                flash.name = "Type1_Muzzle";
+                flash.transform.SetParent(weaponPoint.BoneTr, true);
+                RegisterSessionCombatEffect(flash, 6, false);
+            }
+        }
         if (shot.bullet && !type11 && !cannon && !modelOnly && presentationRuntime != null)
         {
-            // FUN_004ea9f0 uses raw texture 22 (summon.png) at the muzzle.
+            // User-requested Unity presentation: beamHit2 replaces the original summon muzzle texture.
             // Billboard size/lifetime in world units is a Unity presentation adapter.
-            var flash = presentationRuntime.CreateOriginalNamedTextureEffect("summon.png",
+            var flash = presentationRuntime.CreateOriginalNamedTextureEffect("beamHit2.png",
                 spawnPosition, spawnRotation, Vector2.one * 0.2f, 0f, Color.white);
             if (flash != null)
             {
+                flash.name = "MachineGun_Muzzle";
                 flash.GetComponent<TestPlayOriginalEffect>()?.UseRadialGradient();
                 RegisterSessionCombatEffect(flash, 4, false);
             }
@@ -6508,6 +6777,42 @@ public partial class TestPlayController : MonoBehaviour
         RaiseRuntimeEvent(TestPlayRuntimeEventType.Sound,"Snd",args,"3");
     }
 
+    static bool ContainsAuthoredSound(List<TestPlayAniInstruction> instructions)
+    {
+        foreach (var instruction in instructions)
+        {
+            // Be conservative about conditional sounds: an authored choice,
+            // including silence in another branch, takes precedence over the adapter.
+            if (string.Equals(instruction.name, "Snd", StringComparison.OrdinalIgnoreCase) ||
+                ContainsAuthoredSound(instruction.thenInstructions) ||
+                ContainsAuthoredSound(instruction.elseInstructions)) return true;
+        }
+        return false;
+    }
+
+    void PresentMissingMeleeSwingSound()
+    {
+        if (meleeSwingPresentationChecked || presentationRuntime == null ||
+            !IsMeleeAttackAction(CurrentActionSelection.logicalActionId)) return;
+        meleeSwingPresentationChecked = true;
+        if (currentScriptAnimation == null || vm == null) return;
+        if (ContainsAuthoredSound(vm.GetCompiledProgram(currentScriptAnimation.squirrelInit).instructions)) return;
+        if (currentScriptAnimation.scripts != null)
+            foreach (var block in currentScriptAnimation.scripts)
+                if (ContainsAuthoredSound(vm.GetCompiledProgram(block.squirrel).instructions)) return;
+
+        // RealAniObserved: Hazel ANI131 has type57 but no Snd; ANI132/133 use
+        // Snd(10). Supply one presentation-only swing on the first hit-volume
+        // creation, preserving source data, authored sounds, and combat/VM traces.
+        var sound = TestPlayPresentationCore.CreateSound(
+            new List<TestPlayScriptValue> { TestPlayScriptValue.Number(10) },
+            presentationRuntime.ResolveAudioAdapter(TestPlayPresentationEventType.Sound, "10"));
+        sound.source = "MissingMeleeSwing";
+        sound.evidence = TestPlayPresentationEvidence.UnityAlternative;
+        sound.diagnostic = "Fallback swing for a melee action with no authored Snd command.";
+        RaisePresentationEvent(sound);
+    }
+
     void SpawnMeleeAttack(List<TestPlayScriptValue> args, string source, float fallbackDamage)
     {
         // FUN_004fa150: [2]=WEAPONPOINT, [3]/100=長さ, [5]=攻防双方のhit-stop、
@@ -6528,6 +6833,7 @@ public partial class TestPlayController : MonoBehaviour
         }
 
         EnsureAttackProfile();
+        PresentMissingMeleeSwingSound();
         activeMeleeAttacks.Add(TestPlayCombatCore.CreateMeleeAttackState(
             attackProfile,
             fallbackDamage,
@@ -6665,7 +6971,9 @@ public partial class TestPlayController : MonoBehaviour
         if (towardSource.sqrMagnitude < 0.000001f)
             towardSource = -(snapshot.Rotation * Vector3.forward);
         Vector3 position = center + towardSource.normalized * Mathf.Min(modelRadius * (melee ? 0.45f : 0.85f), 1.2f);
-        if (!melee && (snapshot.ShotCapsuleEnd - snapshot.ShotCapsuleStart).sqrMagnitude > 0f)
+        // Unity placement: the old melee offset buried flashes inside armor.
+        // Use the exposed capsule surface without changing collision or damage.
+        if ((snapshot.ShotCapsuleEnd - snapshot.ShotCapsuleStart).sqrMagnitude > 0f)
         {
             center = (snapshot.ShotCapsuleStart + snapshot.ShotCapsuleEnd) * 0.5f;
             towardSource = attackerPosition - center;
@@ -8435,6 +8743,15 @@ public partial class TestPlayController : MonoBehaviour
 
     void ResetRuntimeFlags()
     {
+        guardInputLatched = guardAnimationFinished = guardShotActive = false;
+        guardCooldownTicks = 0;
+        StockProtected = false;
+        ReleaseCaptureLinks();
+        lastMeleeVictim = default;
+        captureWeaponPoint = 0; captureAnimation = -1;
+        Array.Clear(subScripts, 0, subScripts.Length);
+        executingSubScript = null;
+        scriptRandomState = 0x6d2b79f5;
         if (IsTransformed) ResetTransformationAttitude();
         type11ShotSequence = 0;
         Array.Clear(contactParameters, 0, contactParameters.Length);
@@ -8443,6 +8760,7 @@ public partial class TestPlayController : MonoBehaviour
         auxiliaryEnergyDeltaPerTick = 0;
         procDiagnosticWarnings.Clear();
         RestoreSessionModelVisibility();
+        RestoreStockVisual();
         SessionDefeated = false;
         sessionReactionScriptActive = sessionReactionBlockEntered = false;
         sessionDefeatCameraTicks = -1;

@@ -9,7 +9,7 @@ public class TestPlaySwordBeamEffect : MonoBehaviour
     Transform[] primaryPlanes;
     Transform[] linePlanes;
     Mesh[] lineMeshes;
-    struct BladePose { public Vector3 root, direction; }
+    struct BladePose { public Vector3 root, tip; }
     readonly List<BladePose> history = new List<BladePose>();
     public int HistoryCount => history.Count;
     Renderer[] lineRenderers;
@@ -25,6 +25,7 @@ public class TestPlaySwordBeamEffect : MonoBehaviour
     public bool HasPrimaryLayer => primaryPlanes != null && primaryPlanes.Length > 0;
     public bool HasLineLayer => linePlanes != null && linePlanes.Length > 0;
     public bool IsLineBlurVisible { get; private set; }
+    float DisplayLength => Mathf.Max(0.0001f, Mathf.Abs(CurrentLength));
     public int PrimaryPlaneCount => primaryPlanes != null ? primaryPlanes.Length : 0;
     public int LinePlaneCount => linePlanes != null ? linePlanes.Length : 0;
 
@@ -89,10 +90,9 @@ public class TestPlaySwordBeamEffect : MonoBehaviour
 
     void ApplyPrimaryGeometry()
     {
-        float displayLength = Mathf.Max(0.0001f, Mathf.Abs(CurrentLength));
         ConfigureCrossedPlanes(
             primaryPlanes,
-            displayLength,
+            DisplayLength,
             CurrentPrimaryWidth);
     }
 
@@ -129,12 +129,12 @@ public class TestPlaySwordBeamEffect : MonoBehaviour
     {
         if (anchor == null || linePlanes == null || linePlanes.Length == 0)
         { history.Clear(); SetLineBlurVisible(false); return; }
-        history.Add(new BladePose { root=transform.position, direction=transform.forward });
+        history.Add(CurrentPose());
         while (history.Count > 5) history.RemoveAt(0);
         bool moved=false;
         for(int i=1;i<history.Count;i++)
             moved |= (history[i].root-history[0].root).sqrMagnitude > MotionEpsilon*MotionEpsilon ||
-                (history[i].direction-history[0].direction).sqrMagnitude > MotionEpsilon*MotionEpsilon;
+                (history[i].tip-history[0].tip).sqrMagnitude > MotionEpsilon*MotionEpsilon;
         bool visible=moved && Mathf.Abs(CurrentLength)>MotionEpsilon;
         if(visible) UpdateLineBlurGeometry();
         SetLineBlurVisible(visible);
@@ -148,6 +148,8 @@ public class TestPlaySwordBeamEffect : MonoBehaviour
             var plane=linePlanes[i]; if(plane==null)continue;
             plane.localPosition=Vector3.zero;plane.localRotation=Quaternion.identity;plane.localScale=Vector3.one;
             lineRenderers[i]=plane.GetComponent<Renderer>();
+            if (lineRenderers[i] != null && lineRenderers[i].sharedMaterial != null)
+                lineRenderers[i].sharedMaterial.SetFloat("_SwordTrail", 1f);
             var filter=plane.GetComponent<MeshFilter>(); if(filter==null)continue;
             lineMeshes[i]=new Mesh { name="SwordHistory",hideFlags=HideFlags.DontSave };
             filter.sharedMesh=lineMeshes[i];
@@ -166,7 +168,8 @@ public class TestPlaySwordBeamEffect : MonoBehaviour
             int i=Mathf.Min(n/5,history.Count-2);float t=(n-i*5)/5f;
             var a=history[Mathf.Max(0,i-1)];var b=history[i];var c=history[i+1];var d=history[Mathf.Min(history.Count-1,i+2)];
             Vector3 root=Catmull(a.root,b.root,c.root,d.root,t);
-            Vector3 tip=Catmull(a.root+a.direction*CurrentLength,b.root+b.direction*CurrentLength,c.root+c.direction*CurrentLength,d.root+d.direction*CurrentLength,t);
+            // Store each tip: growth/retraction must not resize historical poses.
+            Vector3 tip=Catmull(a.tip,b.tip,c.tip,d.tip,t);
             vertices[n*2]=transform.InverseTransformPoint(root); vertices[n*2+1]=transform.InverseTransformPoint(tip);
             float v=1-n/(float)(samples-1);uv[n*2]=new Vector2(0,v);uv[n*2+1]=new Vector2(1,v);
             if(n==samples-1)continue;
@@ -177,8 +180,16 @@ public class TestPlaySwordBeamEffect : MonoBehaviour
     }
     void CaptureCurrentPose()
     {
-        history.Clear();history.Add(new BladePose {root=transform.position,direction=transform.forward});
+        history.Clear();history.Add(CurrentPose());
     }
+
+    BladePose CurrentPose() => new BladePose
+    {
+        root = transform.position,
+        // Unity adapter: match the primary planes' local Z length, including the
+        // ANI part/WEAPONPOINT hierarchy scale. Keep each world-space snapshot.
+        tip = transform.TransformPoint(Vector3.forward * DisplayLength)
+    };
 
     void SetLineBlurVisible(bool visible)
     {

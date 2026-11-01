@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -27,6 +28,8 @@ public sealed class TestPlaySessionBootstrap : MonoBehaviour
     CancellationTokenSource loading;
     Task startTask, stopTask;
     string firstSource, secondSource;
+    TestPlayBattleDefinition battleDefinition;
+    readonly List<TestPlayCpuInputProvider> cpuProviders = new List<TestPlayCpuInputProvider>();
     public TestPlayCpuSettings OpponentCpuSettings { get; private set; } = new TestPlayCpuSettings();
     public TestPlayCpuInputProvider OpponentCpu { get; private set; }
 
@@ -40,7 +43,18 @@ public sealed class TestPlaySessionBootstrap : MonoBehaviour
             (startTask != null && !startTask.IsCompleted) || (stopTask != null && !stopTask.IsCompleted))
             throw new InvalidOperationException("起動・停止処理の完了後に開始してください。");
         OpponentCpuSettings = cpuSettings ?? throw new ArgumentNullException(nameof(cpuSettings));
+        battleDefinition = null;
         return BeginStart(firstPath, secondPath, token);
+    }
+
+    public Task StartBattleAsync(TestPlayBattleDefinition definition, CancellationToken token = default)
+    {
+        if (definition == null) throw new ArgumentNullException(nameof(definition));
+        if (destroyed || restarting || Status == "Loading" || Status == "Running" || Status == "Stopping" ||
+            (startTask != null && !startTask.IsCompleted) || (stopTask != null && !stopTask.IsCompleted))
+            throw new InvalidOperationException("起動・停止処理の完了後に開始してください。");
+        battleDefinition = definition;
+        return BeginStart(null, null, token);
     }
 
     Task BeginStart(string firstPath, string secondPath, CancellationToken token)
@@ -55,9 +69,15 @@ public sealed class TestPlaySessionBootstrap : MonoBehaviour
     {
         try
         {
-            keyboard = new TestPlayBufferedInputProvider(1);
-            OpponentCpu = OpponentCpuSettings.Mode == TestPlayCpuMode.Cpu
+            int localIndex = 1;
+            if (battleDefinition != null)
+                for (int i = 0; i < battleDefinition.Participants.Count; i++)
+                    if (battleDefinition.Participants[i].ParticipantId == battleDefinition.LocalParticipantId) localIndex = i + 1;
+            keyboard = new TestPlayBufferedInputProvider(localIndex);
+            foreach (var previous in cpuProviders) previous.Dispose(); cpuProviders.Clear();
+            OpponentCpu = battleDefinition == null && OpponentCpuSettings.Mode == TestPlayCpuMode.Cpu
                 ? new TestPlayCpuInputProvider(OpponentCpuSettings) : null;
+            if (OpponentCpu != null) cpuProviders.Add(OpponentCpu);
             if (gameCamera != null)
             {
                 var adapter = gameCamera.GetComponent<TestPlayCameraController>();
@@ -69,14 +89,28 @@ public sealed class TestPlaySessionBootstrap : MonoBehaviour
                 previousCamera = cameraAdapter.controlledCamera;
                 cameraAdapter.controlledCamera = gameCamera;
             }
-            Session = await GameSession.CreateAsync(new[] {
+            var spawns = new List<TestPlayMechSpawn>();
+            if (battleDefinition == null) spawns.AddRange(new[] {
                 CreateSpawn(firstPath, playerSlot, new Vector3(-3, 0, 0), Quaternion.identity,
                     keyboard, cameraAdapter, showHud: true, hudCanvas, presentationTemplate),
                 CreateSpawn(secondPath, opponentSlot, new Vector3(3, 0, 12), Quaternion.Euler(0, 180, 0),
                     (ITestPlayInputProvider)OpponentCpu ?? new TestPlayIdleInputProvider(), null, showHud: false, null, presentationTemplate)
-            }, TestPlaySessionClock.Automatic, token);
+            });
+            else foreach (var p in battleDefinition.Participants)
+            {
+                bool local = p.ParticipantId == battleDefinition.LocalParticipantId;
+                var cpu = p.Input == TestPlayParticipantInput.Cpu ? new TestPlayCpuInputProvider(p.Cpu) : null;
+                if (cpu != null) { cpuProviders.Add(cpu); if (OpponentCpu == null) { OpponentCpu = cpu; OpponentCpuSettings = p.Cpu; } }
+                var spawn = CreateSpawn(p.SourcePath, local ? playerSlot : spawns.Exists(x => x.Host == opponentSlot?.gameObject) ? null : opponentSlot,
+                    new Vector3(p.SpawnIndex * 5, 0, local ? 0 : 12), local ? Quaternion.identity : Quaternion.Euler(0, 180, 0),
+                    local ? keyboard : (ITestPlayInputProvider)cpu ?? new TestPlayIdleInputProvider(), local ? cameraAdapter : null,
+                    local, local ? hudCanvas : null, presentationTemplate);
+                spawn.ParticipantId = p.ParticipantId; spawn.TeamId = p.TeamId; spawns.Add(spawn);
+            }
+            Session = await GameSession.CreateAsync(spawns, TestPlaySessionClock.Automatic, token, battleDefinition);
             token.ThrowIfCancellationRequested();
             Session.Start();
+            Session.LocalMech.Controller.GetComponent<TestPlayHudRuntime>()?.BindSessionNavigation(Session);
             Status = "Running";
         }
         catch (Exception e)
@@ -123,6 +157,7 @@ public sealed class TestPlaySessionBootstrap : MonoBehaviour
     public int AdvanceInput(TestPlaySessionInput input, double seconds)
     {
         if (Status != "Running") throw new InvalidOperationException("セッションは実行中ではありません。");
+        if (Time.timeScale == 0f) return 0;
         keyboard.Submit(CombatEnded ? default : input);
         return Session.Advance(seconds);
     }
@@ -139,7 +174,7 @@ public sealed class TestPlaySessionBootstrap : MonoBehaviour
         try
         {
             if (Session != null) await Session.StopAsync();
-            OpponentCpu?.Dispose();
+            foreach (var cpu in cpuProviders) cpu.Dispose(); cpuProviders.Clear();
             await RestoreCameraAsync();
             keyboard = null;
             Status = failed ? "Faulted" : cancelled ? "Cancelled" : "Stopped";

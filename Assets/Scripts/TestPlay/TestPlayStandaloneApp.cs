@@ -9,9 +9,10 @@ using UnityEngine.Localization.Settings;
 
 /// <summary>Game flow and read-only mech catalogue. Scene views own their Canvas elements.
 /// Scene/loading presentation is a Unity alternative; the existing 60 Hz session owns combat.</summary>
-public sealed class TestPlayStandaloneApp : MonoBehaviour
+public sealed partial class TestPlayStandaloneApp : MonoBehaviour
 {
     public const string SelectionScene = "Assets/Scenes/MechSelection.unity";
+    public const string TitleScene = "Assets/Scenes/Title.unity";
     public const string BattleScene = "Assets/Scenes/StandaloneTestPlay.unity";
     const string DefaultRelativeDataRoot = "Windom_Data";
     const string DefaultRelativeMechsRoot = "Windom_Data\\Robo";
@@ -85,12 +86,16 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
         if (Instance != null && Instance != this) { gameObject.SetActive(false); Destroy(gameObject); return; }
         Instance = this;
         DontDestroyOnLoad(gameObject);
+        TestPlayGraphicsSettings.Ensure();
         Music = gameObject.AddComponent<TestPlayBgmPlayer>();
     }
 
     async void Start()
     {
         if (Instance != this) return;
+        string entry = SceneManager.GetActiveScene().path;
+        if (entry == ArcadeSelectionScene || entry == ArcadeBattleScene || Array.IndexOf(Environment.GetCommandLineArgs(), "--arcade") >= 0)
+            GameMode = TestPlayGameMode.Arcade;
         Application.runInBackground = true;
         string explicitData = Argument("--data-folder");
         string explicitMechs = Argument("--mechs-folder");
@@ -124,14 +129,14 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
             string presentation = Argument("--verify-presentation-output");
             if (!string.IsNullOrEmpty(output) || !string.IsNullOrEmpty(presentation))
             {
-                await LoadSceneAsync(BattleScene);
+                await LoadSceneAsync(BattleSceneForMode);
                 BindBattle();
                 SetPhase(TestPlayLocalization.Text("検証中"), false);
                 if (!string.IsNullOrEmpty(presentation))
                 {
                     var report = await TestPlayPresentationVerification.RunAsync(first, presentation, gameCamera, token, host.presentationTemplate);
                     Debug.Log("[Standalone Player] Presentation " + JsonUtility.ToJson(report));
-                    await LoadSceneAsync(SelectionScene); BindSelection();
+                    await LoadSceneAsync(SelectionSceneForMode); BindSelection();
                     loadingView.Show(false);
                     await CaptureSelectionVerification(presentation, "selection-ui.png");
                     ReleaseImages();
@@ -149,9 +154,11 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
             }
             else if (!string.IsNullOrEmpty(first))
                 await EnterBattleAsync(first, Argument("--opponent") ?? first, token);
-            else
+            else if (entry != TitleScene || Array.IndexOf(Environment.GetCommandLineArgs(), "--arcade") >= 0 ||
+                !string.IsNullOrEmpty(Argument("--verify-cpu-output")) || !string.IsNullOrEmpty(Argument("--verify-integration-output")) ||
+                !string.IsNullOrEmpty(Argument("--verify-movement-output")) || !string.IsNullOrEmpty(Argument("--verify-ui-output")))
             {
-                await LoadSceneAsync(SelectionScene);
+                await LoadSceneAsync(SelectionSceneForMode);
                 BindSelection();
             }
             IsReady = true;
@@ -298,6 +305,7 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
     public Task StartBattleAsync()
     {
         if (IsBusy || quitting) return Task.CompletedTask;
+        if (GameMode == TestPlayGameMode.Arcade) return StartArcadeAsync();
         return ExecuteAsync(async token => {
             // Validate both independent selections before leaving the selection scene.
             string first = ResolveSelectedPath(firstIndex);
@@ -309,21 +317,23 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
     async Task EnterBattleAsync(string first, string second, CancellationToken token)
     {
         Music.Stop();
-        await LoadSceneAsync(BattleScene);
+        await LoadSceneAsync(BattleSceneForMode);
         token.ThrowIfCancellationRequested();
         BindBattle();
+        host.enabled = false;
         ReleaseImages();
-        if (SelectedMap != null)
+        if (BattleMap != null)
         {
-            SetPhase(TestPlayLocalization.Text("マップを読み込み中: ") + SelectedMap.Name, false);
+            SetPhase(TestPlayLocalization.Text("マップを読み込み中: ") + BattleMap.Name, false);
             Stage = new GameObject("LoadedStage").AddComponent<TestPlayStageRuntime>();
-            await Stage.LoadAsync(SelectedMap, gameCamera, token);
+            await Stage.LoadAsync(BattleMap, gameCamera, token);
             Stage.PlacePlayers(playerSlot, opponentSlot);
             var environment = GameObject.Find("StandaloneGround");
             if (environment != null) environment.SetActive(false);
         }
         SetPhase(TestPlayLocalization.Text("機体データを読み込み中"), false);
-        await host.StartWithCpuAsync(first, second, OpponentCpuSettings, token);
+        if (ArcadeRun != null) await host.StartBattleAsync(ArcadeRun.Current, token);
+        else await host.StartWithCpuAsync(first, second, OpponentCpuSettings, token);
         token.ThrowIfCancellationRequested();
         if (host.Session != null)
         {
@@ -331,13 +341,19 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
             foreach (var mech in host.Session.Mechs) combatDistance = Mathf.Max(combatDistance, mech.Controller.GetConfiguredLockDistance());
             FindFirstObjectByType<TestPlayStageAtmosphere>()?.SetCombatDistance(combatDistance);
         }
-        FindFirstObjectByType<TestPlayPilotBattle>()?.Bind(host.Session, FirstPilot, SecondPilot);
-        await Music.PlayAsync(SelectedBgm, token);
+        if (Stage != null && host.Session.BattleRules != null)
+        { var stage = Stage; var session = host.Session; session.ResolveRespawnPosition = mech => stage.FindRespawn(session, mech); }
+        FindFirstObjectByType<TestPlayPilotBattle>()?.Bind(host.Session, BattlePilot(false), BattlePilot(true));
+        await Music.PlayAsync(ArcadeRun != null ? ArcadeRun.Current.BgmPath : SelectedBgm, token);
+        token.ThrowIfCancellationRequested();
+        if (ArcadeRun != null && !ArcadeRun.TryStartBattle(ArcadeRun.Attempt)) throw new InvalidOperationException("開始予定が無効です。");
+        host.enabled = true;
         UnityEngine.EventSystems.EventSystem.current?.SetSelectedGameObject(null);
     }
 
     public Task RestartBattleAsync()
     {
+        if (ArcadeRun != null) return RetryArcadeAsync();
         if (IsBusy || quitting || host == null || host.Status != "Running") return Task.CompletedTask;
         return ExecuteAsync(async token => {
             SetPhase(TestPlayLocalization.Text("再戦の準備中"), false);
@@ -350,7 +366,17 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
     public Task ReturnToSelectionAsync()
     {
         if (IsBusy || quitting) return Task.CompletedTask;
-        return ExecuteAsync(async token => { await StopBattleAsync(); await LoadSceneAsync(SelectionScene); BindSelection(); });
+        return ExecuteAsync(async token => { DiscardArcadeRun(); await StopBattleAsync(); await LoadSceneAsync(SelectionSceneForMode); BindSelection(); });
+    }
+
+    public Task ReturnToTitleAsync()
+    {
+        if (IsBusy || quitting) return Task.CompletedTask;
+        return ExecuteAsync(async token => {
+            DiscardArcadeRun(); await StopBattleAsync(); ReleaseImages();
+            selectionView = null;
+            await LoadSceneAsync(TitleScene);
+        });
     }
 
     public void CancelLoading()
@@ -388,11 +414,16 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
         try { await action(token); message = () => ""; LastOperationSucceeded = true; }
         catch (Exception e)
         {
+            if (ArcadeRun != null)
+            {
+                if (e is OperationCanceledException) DiscardArcadeRun();
+                else ArcadeRun.TryFailLoad(ArcadeRun.Attempt, e.Message);
+            }
             message = () => e is OperationCanceledException ? TestPlayLocalization.Text("読込を中止しました。") : TestPlayLocalization.Text("読み込みに失敗しました: ") + e.Message;
             try
             {
                 await StopBattleAsync();
-                if (!quitting) { await LoadSceneAsync(SelectionScene); BindSelection(); IsReady = true; }
+                if (!quitting) { await LoadSceneAsync(SelectionSceneForMode); BindSelection(); IsReady = true; }
             }
             catch (Exception recovery) { var previous = message; message = () => previous() + TestPlayLocalization.Text("\n選択画面への復帰に失敗しました: ") + recovery.Message; Debug.LogException(recovery); }
         }
@@ -418,7 +449,7 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
     async Task LoadSceneAsync(string path)
     {
         if (SceneManager.GetActiveScene().path == path) return;
-        SetPhase(path == SelectionScene ? TestPlayLocalization.Text("機体選択画面を読み込み中") : TestPlayLocalization.Text("戦闘シーンを読み込み中"), true);
+        SetPhase(path == SelectionScene || path == ArcadeSelectionScene ? TestPlayLocalization.Text("機体選択画面を読み込み中") : TestPlayLocalization.Text("戦闘シーンを読み込み中"), true);
         // Unity scene loads cannot be cancelled midway. Finish activation, then honour cancellation
         // before loading mechs; cleanup and return to selection use the same serialized flow.
         var load = SceneManager.LoadSceneAsync(path, LoadSceneMode.Single);
@@ -448,10 +479,10 @@ public sealed class TestPlayStandaloneApp : MonoBehaviour
             throw new InvalidOperationException("戦闘の主光源がありません。");
         var lighting = sun.GetComponent<TestPlayStageLighting>();
         if (lighting == null) lighting = sun.AddComponent<TestPlayStageLighting>();
-        lighting.Apply(SelectedMap?.Name);
+        lighting.Apply(BattleMap?.Name, BattleMap?.Environment);
         var atmosphere = sun.GetComponent<TestPlayStageAtmosphere>();
         if (atmosphere == null) atmosphere = sun.AddComponent<TestPlayStageAtmosphere>();
-        atmosphere.Apply(SelectedMap?.Name);
+        atmosphere.Apply(BattleMap?.Name, BattleMap?.Environment);
         if (gameCamera.GetComponent<TestPlayStagePostProcessing>() == null)
             gameCamera.gameObject.AddComponent<TestPlayStagePostProcessing>();
         view.Bind(this);

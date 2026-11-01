@@ -213,6 +213,9 @@ public class TestPlayProjectile : MonoBehaviour
                 combinedHitRadius = hitRadius + (targetAlive ? target.hitRadius : 0f)
             });
 
+        Vector3 startPosition = transform.position;
+        bool worldContact = TryGetWorldStop(startPosition, result.position, out Vector3 stopPosition);
+        if (worldContact) result.position = stopPosition;
         age = result.age;
         transform.SetPositionAndRotation(result.position, result.rotation);
         if (result.expired)
@@ -221,13 +224,14 @@ public class TestPlayProjectile : MonoBehaviour
             return true;
         }
 
-        if (result.hit && targetAlive)
+        if (targetAlive && TestPlayCombatCore.IntersectsType1TrailSegmentSphere(startPosition, result.position, target.transform.position, hitRadius + target.hitRadius))
         {
             ApplyHit(transform.position - transform.forward);
             Expire();
             return true;
         }
 
+        if (worldContact) { Expire(); return true; }
         return false;
     }
 
@@ -368,10 +372,10 @@ public class TestPlayProjectile : MonoBehaviour
         }
 
         // Unity terrain adapter: swept center ray against non-mech, non-trigger
-        // world colliders. Canon stops at the nearest wall; Canon2 keeps its endpoint
-        // and emits its +38 visual for each crossed collider, without consuming life.
+        // world colliders. User-requested terrain blocking also stops Canon2 at
+        // the first wall; character penetration remains the authored attack contract.
         var worldHits = FindCannonWorldContacts(start,transform.position);
-        if (!penetrating && worldHits.Count > 0) transform.position = worldHits[0].point;
+        if (worldHits.Count > 0) transform.position = worldHits[0].point;
         originalType1Trail.Add(transform.position);
         while (originalType1Trail.Count > Mathf.Max(1,trailPointCount)) originalType1Trail.RemoveAt(0);
         originalType1TrailEffect?.SetTrail(originalType1Trail);
@@ -418,10 +422,12 @@ public class TestPlayProjectile : MonoBehaviour
                 break;
             }
         }
-        foreach (var worldHit in worldHits)
+        if (worldHits.Count > 0)
         {
-            FinishCannonContact(worldHit.point,true);
-            if (!penetrating) break;
+            FinishCannonContact(worldHits[0].point,true);
+            remainingActiveTicks = 0;
+            Expire();
+            return true;
         }
         return false;
     }
@@ -455,6 +461,28 @@ public class TestPlayProjectile : MonoBehaviour
         return contacts;
     }
 
+    // User-requested Unity collision rule; excludes source/target colliders because
+    // character contact is resolved by the session capsules, and ignores triggers.
+    bool TryGetWorldStop(Vector3 start, Vector3 end, out Vector3 stop)
+    {
+        stop = end;
+        float radius = Mathf.Clamp(hitRadius, .001f, .5f);
+        foreach (var c in Physics.OverlapSphere(start, radius, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+            if (IsWorldCollider(c)) { stop = start; return true; }
+        Vector3 delta = end - start;
+        if (delta.sqrMagnitude < .00000001f) return false;
+        RaycastHit? nearest = null;
+        foreach (var h in Physics.SphereCastAll(start, radius, delta.normalized, delta.magnitude, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+            if (IsWorldCollider(h.collider) && (!nearest.HasValue || h.distance < nearest.Value.distance)) nearest = h;
+        if (!nearest.HasValue) return false;
+        stop = start + delta.normalized * nearest.Value.distance;
+        return true;
+    }
+
+    static bool IsWorldCollider(Collider c) => c != null && !(c is CharacterController) &&
+        c.GetComponentInParent<TestPlayProjectile>() == null && c.GetComponentInParent<RoboStructure>() == null &&
+        c.GetComponentInParent<TestPlayController>() == null && c.GetComponentInParent<TestPlayTargetDummy>() == null;
+
     bool SimulateOriginalType1Tick()
     {
         bool type11Core = collisionKind == TestPlayAttackCollisionKind.OriginalType11;
@@ -467,8 +495,9 @@ public class TestPlayProjectile : MonoBehaviour
         {
             targetAlive = session.TryGet(guidance, out var snapshot);
             targetPosition = targetAlive ? snapshot.Position : Vector3.zero;
-            if (targetAlive && (collisionKind == TestPlayAttackCollisionKind.OriginalType6 ||
-                                collisionKind == TestPlayAttackCollisionKind.OriginalType11))
+            // Unity adapter: keep the same body-centre aim point used at launch.
+            // Guiding type 1 toward the root (feet) bent an otherwise aligned beam.
+            if (targetAlive)
                 targetPosition = (snapshot.ShotCapsuleStart + snapshot.ShotCapsuleEnd) * 0.5f;
         }
         TestPlayType1ProjectileTickResult result = TestPlayCombatCore.TickOriginalType1Projectile(
@@ -484,6 +513,9 @@ public class TestPlayProjectile : MonoBehaviour
                 targetPosition = targetPosition
             });
 
+        // Sweep before accepting character hits: fast shots must not damage through walls.
+        bool worldContact = TryGetWorldStop(transform.position, result.position, out Vector3 stopPosition);
+        if (worldContact) result.position = stopPosition;
         remainingActiveTicks = result.remainingActiveTicks;
         originalType1TargetLinked = result.targetLinked;
         transform.SetPositionAndRotation(result.position, result.rotation);
@@ -587,6 +619,7 @@ public class TestPlayProjectile : MonoBehaviour
             }
         }
 
+        if (worldContact) { remainingActiveTicks = 0; Expire(); return true; }
         return false;
     }
 
